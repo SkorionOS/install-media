@@ -360,42 +360,9 @@ def list_available_disks(device_vendor='', device_product='', device_cpu=''):
 
 
 def check_existing_frzr_installation(disk):
-    """
-    Check if a disk has an existing frzr installation.
-    
-    Args:
-        disk: Disk name without /dev/ (e.g., "sda")
-    
-    Returns:
-        str: 'complete' - full installation (both frzr_efi and frzr_root exist)
-             'incomplete' - remnants (only one of them exists)
-             'none' - no installation found
-    """
-    try:
-        result = subprocess.run(
-            ['lsblk', '-o', 'LABEL', f'/dev/{disk}'],
-            capture_output=True,
-            text=True,
-            check=False
-        )
-        
-        if result.returncode != 0:
-            return 'none'
-        
-        labels = result.stdout
-        has_efi = labels.count('frzr_efi')
-        has_root = labels.count('frzr_root')
-        
-        if has_efi > 0 and has_root > 0:
-            return 'complete'  # Can repair
-        elif has_efi > 0 or has_root > 0:
-            return 'incomplete'  # Remnants, need cleanup
-        else:
-            return 'none'  # New disk
-            
-    except Exception as e:
-        logger.exception(f"Error checking frzr installation: {e}")
-        return 'none'
+    """Compatibility facade: unknown and ambiguous must never mean no install."""
+    from ..engine.detection import detect_installation
+    return detect_installation(disk).status
 
 
 def check_free_space(disk):

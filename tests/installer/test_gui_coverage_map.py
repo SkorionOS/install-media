@@ -72,7 +72,7 @@ def test_gui_disk_handles_all_flow_gates():
     for token in (
         'gate.step == "too_small"',
         'gate.step == "external"',
-        'gate.step == "incomplete"',
+        'gate.step in ("incomplete", "unknown", "ambiguous")',
         "after_disk_selected",
         "after_frzr_check",
         "after_dual_selected",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .events import ProgressEvent
@@ -22,6 +23,9 @@ def bootstrap_argv(plan: InstallPlan, bootstrap_bin: Optional[str] = None) -> Li
 def bootstrap_env(plan: InstallPlan) -> Dict[str, str]:
     """Return env *overlay* (not full environ) for noninteractive frzr-bootstrap."""
     env = {"FRZR_NONINTERACTIVE": "1"}
+    if plan.cleanup_partitions:
+        env["FRZR_CLEANUP_DISK"] = plan.cleanup_disk or ""
+        env["FRZR_CLEANUP_PARTITIONS"] = "\n".join(path + "|" + uuid for path, uuid in plan.cleanup_partitions)
     if plan.mode != "dual":
         return env
 
@@ -41,6 +45,24 @@ def bootstrap_spec(plan: InstallPlan) -> Tuple[List[str], Dict[str, str]]:
     return bootstrap_argv(plan), bootstrap_env(plan)
 
 
+def require_safe_backend(executable: str) -> None:
+    """Read-only compatibility check; NEVER execute unknown legacy --flags.
+
+    Old frzr interprets unknown flags as installation arguments. The packaged
+    shell protocol marker is deliberately inspected without starting it.
+    """
+    resolved = shutil.which(executable)
+    if not resolved:
+        raise RuntimeError("frzr-bootstrap is unavailable")
+    try:
+        with open(resolved, "rb") as source:
+            header = source.read(8192)
+    except OSError as exc:
+        raise RuntimeError("Cannot verify the frzr installer safety protocol") from exc
+    if b"# FRZR_INSTALLER_PROTOCOL=1" not in header.splitlines():
+        raise RuntimeError("安装已阻止：需要配套更新支持安全检测和显式清理协议的 frzr-bootstrap (protocol 1)")
+
+
 class BootstrapService:
     """Runs frzr-bootstrap from an InstallPlan."""
 
@@ -52,10 +74,24 @@ class BootstrapService:
         return self.runner.process
 
     def cancel(self) -> None:
-        self.runner.cancel()
+        return self.runner.cancel()
 
     def run(self, plan: InstallPlan, *, log_file: Optional[str] = None) -> RunResult:
         argv, env = bootstrap_spec(plan)
+        stub_mode = (
+            os.environ.get("INSTALLER_REQUIRE_STUB", "") in ("1", "true", "yes")
+            and bool(os.environ.get("INSTALLER_FRZR_BOOTSTRAP"))
+            and argv[0] not in ("frzr-bootstrap", "/usr/bin/frzr-bootstrap")
+        )
+        if not CommandRunner.dry_run_enabled() and not stub_mode:
+            require_safe_backend(argv[0])
+            from .detection import detect_installation
+            detection = detect_installation(plan.disk)
+            if detection.status not in ("none", "complete"):
+                raise ValueError(f"Installation blocked: {detection.status}: {detection.reason}")
+            if plan.mode == "repair" and detection.status != "complete":
+                raise ValueError("Repair requires a complete installation on the selected disk")
+
         # Guard: refuse real frzr unless explicitly allowed when not dry-run
         if (
             not CommandRunner.dry_run_enabled()
@@ -71,7 +107,6 @@ class BootstrapService:
                     "(set INSTALLER_DRY_RUN=1 or INSTALLER_FRZR_BOOTSTRAP=stub)"
                 )
 
-        self.runner.emit(ProgressEvent.stage("bootstrap", f"mode={plan.mode} disk={plan.disk_path()}"))
         if log_file:
             os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
             with open(log_file, "w", encoding="utf-8") as fh:

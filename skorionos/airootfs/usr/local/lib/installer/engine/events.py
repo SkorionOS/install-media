@@ -12,6 +12,7 @@ class EventKind(str, Enum):
     LOG = "log"
     PROGRESS = "progress"
     FINISHED = "finished"
+    STATE = "state"
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,7 @@ class ProgressEvent:
     ratio: Optional[float] = None
     ok: Optional[bool] = None
     error: Optional[str] = None
+    cancelled: bool = False
 
     @classmethod
     def stage(cls, stage: str, message: str = "") -> "ProgressEvent":
@@ -36,5 +38,5 @@ class ProgressEvent:
         return cls(kind=EventKind.PROGRESS, ratio=ratio, message=label)
 
     @classmethod
-    def finished(cls, ok: bool, error: Optional[str] = None) -> "ProgressEvent":
-        return cls(kind=EventKind.FINISHED, ok=ok, error=error, message=error or "")
+    def finished(cls, ok: bool, error: Optional[str] = None, *, cancelled: bool = False) -> "ProgressEvent":
+        return cls(kind=EventKind.FINISHED, ok=ok, error=error, message=error or "", cancelled=cancelled)

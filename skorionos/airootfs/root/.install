@@ -1,9 +1,19 @@
 #!/bin/bash
 # shellcheck disable=SC2034,SC2086,SC2155,SC1091
 
+function probe_install_source() {
+  # Test status, never HTML spelling. This is source reachability, not WiFi attachment.
+  curl --fail --silent --show-error --location --head --connect-timeout 3 --max-time 8 \
+    --output /dev/null -- "${INSTALLER_NETWORK_PROBE_URL:-https://github.com/SkorionOS}" 2>/dev/null
+}
+
 function check_internet_connection() {
+  # Keep a user's offline choice and avoid the startup/classic double preflight.
+  [ "${OFFLINE_MODE:-}" = "true" ] && return 0
+  [ "${INSTALLER_NETWORK_CHECKED:-}" = "true" ] && return 0
+  export INSTALLER_NETWORK_CHECKED=true
   # 检查是否已有网络连接
-  if curl -Ls --http1.1 --connect-timeout 5 https://www.baidu.com | grep '<html' >/dev/null 2>&1; then
+  if probe_install_source; then
     echo "网络连接正常"
     export OFFLINE_MODE=false
     return 0
@@ -14,7 +24,7 @@ function check_internet_connection() {
     TEMP_FILE=$(mktemp)
     
     if (dialog --colors --title "${TITLE_COLOR}网络检测\Zn" \
-      --menu "未检测到互联网连接\n\n请选择操作：" 15 60 3 \
+      --menu "安装源暂不可达（不代表 WiFi 未连接）\n\n请选择操作：" 15 60 3 \
       "config" "网络配置 -- 设置网络连接" \
       "skip"   "跳过 -- 使用离线安装（仅限本地镜像）" \
       "exit"   "退出 -- 退出安装程序" \
@@ -27,7 +37,7 @@ function check_internet_connection() {
         config)
           nmtui-connect
           # 重新检查网络
-          if curl -Ls --http1.1 --connect-timeout 5 https://www.baidu.com | grep '<html' >/dev/null 2>&1; then
+          if probe_install_source; then
             echo "网络连接成功"
             export OFFLINE_MODE=false
             return 0
@@ -68,51 +78,32 @@ function is_ssh_session() {
 
 function reload_network_connections() {
   echo "正在应用新的网络配置..."
-  
-  if ! command -v nmcli &> /dev/null; then
-    echo "nmcli不可用，使用服务重启方式"
-    systemctl restart NetworkManager 2>/dev/null
-    sleep 3
-    return 0
-  fi
-  
-  # 1. 重新加载配置
-  nmcli connection reload 2>/dev/null
-  
-  # 2. 获取可用的连接
-  local available_connections=$(nmcli -t -f NAME,TYPE connection show 2>/dev/null | grep -v loopback)
-  
-  if [ -n "$available_connections" ]; then
-    echo "找到可用连接，尝试激活..."
-    
-    # 3. 按优先级尝试连接 (wifi > ethernet > 其他)
-    echo "$available_connections" | grep wifi | head -1 | cut -d: -f1 | while read conn; do
-      if [ -n "$conn" ]; then
-        echo "激活WiFi连接: $conn"
-        nmcli connection up "$conn" 2>/dev/null && return 0
-      fi
-    done
-    
-    echo "$available_connections" | grep ethernet | head -1 | cut -d: -f1 | while read conn; do
-      if [ -n "$conn" ]; then
-        echo "激活以太网连接: $conn"
-        nmcli connection up "$conn" 2>/dev/null && return 0
-      fi
-    done
-    
-    # 4. 如果以上都失败，尝试第一个可用连接
-    echo "$available_connections" | head -1 | cut -d: -f1 | while read conn; do
-      if [ -n "$conn" ]; then
-        echo "激活连接: $conn"
-        nmcli connection up "$conn" 2>/dev/null
-      fi
-    done
-  else
-    echo "未找到可用连接配置"
-  fi
-  
-  sleep 2
-  echo "网络配置应用完成"
+  command -v nmcli >/dev/null 2>&1 || return 1
+  # timeout bounds D-Bus/tool hangs as well as nmcli's operation wait.
+  timeout 8 nmcli --wait 5 connection reload 2>/dev/null || return 1
+  local uuid kind active candidates
+  active=$(timeout 8 nmcli --wait 5 -t -f UUID,TYPE connection show --active 2>/dev/null)
+  while IFS=: read -r uuid kind; do
+    case "$kind" in wifi|802-11-wireless|ethernet|802-3-ethernet) return 0 ;; esac
+  done <<< "$active"
+  candidates=$(timeout 8 nmcli --wait 5 -t -f UUID,TYPE connection show 2>/dev/null)
+  # UUIDs have no escaped display-name delimiters. Parent-shell loops return
+  # immediately on success and never retry the same profile through a fallback.
+  local priority
+  for priority in wifi ethernet other; do
+    while IFS=: read -r uuid kind; do
+      [ -n "$uuid" ] || continue
+      case "$kind" in
+        wifi|802-11-wireless) [ "$priority" = wifi ] || continue ;;
+        ethernet|802-3-ethernet) [ "$priority" = ethernet ] || continue ;;
+        loopback|'') continue ;;
+        *) [ "$priority" = other ] || continue ;;
+      esac
+      timeout 25 nmcli --wait 20 connection up uuid "$uuid" 2>/dev/null && return 0
+    done <<< "$candidates"
+  done
+  echo "未激活保存的网络配置，请在网络页选择连接"
+  return 1
 }
 
 function copy_system_configs() {

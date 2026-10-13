@@ -48,26 +48,10 @@ class NetworkPage(BasePage):
     
     def populate_content(self, content_box: Gtk.Box):
         """Populate content with network status and WiFi list."""
-        # Show success status if online
-        if self.is_online:
-            status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=config.scaled(10))
-            status_box.add_css_class("info-box")
-            status_box.add_css_class("success")
-            status_box.set_size_request(config.scaled(600), -1)
-            status_box.set_halign(Gtk.Align.CENTER)
-            
-            icon_label = _create_icon_label_box("radio-checked-symbolic", "网络已连接，可以继续安装")
-            status_box.append(icon_label)
-            
-            # Get connection info
-            conn_ssid = self.app.nm.get_connected_wifi_ssid()
-            if conn_ssid:
-                info_label = Gtk.Label(label=f"当前连接: {conn_ssid}")
-                info_label.set_wrap(True)
-                status_box.append(info_label)
-            
-            content_box.append(status_box)
-        
+        self.app.network_status = Gtk.Label(label="正在检查网络…")
+        self.app.network_status.set_wrap(True)
+        content_box.append(self.app.network_status)
+
         # WiFi list container with fixed border
         wifi_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         wifi_container.add_css_class("info-box")
@@ -95,7 +79,7 @@ class NetworkPage(BasePage):
         """Populate button area with network actions."""
         # Back button
         back_btn = UIComponents.create_button("返回", "go-previous-symbolic")
-        back_btn.connect("clicked", lambda b: self.app.go_back())
+        back_btn.connect("clicked", lambda b: _leave_network(self.app, self.app.go_back))
         button_box.append(back_btn)
         
         # Refresh button
@@ -103,28 +87,35 @@ class NetworkPage(BasePage):
         refresh_btn.connect("clicked", lambda b: self.app.show_page(1, add_to_history=False))
         button_box.append(refresh_btn)
         
-        # Connect/Disconnect button
-        if self.is_online:
-            conn_btn = UIComponents.create_button("重新连接", "network-wireless-symbolic")
-            conn_btn.connect("clicked", lambda b: _on_wifi_connect(self.app))
-            button_box.append(conn_btn)
-            
-            # Disconnect button for currently connected WiFi
-            connected_ssid = self.app.nm.get_connected_wifi_ssid()
-            if connected_ssid:
-                disconnect_btn = UIComponents.create_button("断开", "network-wireless-offline-symbolic")
-                disconnect_btn.connect("clicked", lambda b: _on_wifi_disconnect(self.app, connected_ssid))
-                button_box.append(disconnect_btn)
-        else:
-            conn_btn = UIComponents.create_button("连接", "network-wireless-symbolic")
-            conn_btn.connect("clicked", lambda b: _on_wifi_connect(self.app))
-            button_box.append(conn_btn)
-        
+        conn_btn = UIComponents.create_button("重新连接" if self.app.nm.get_connected_wifi_ssid() else "连接", "network-wireless-symbolic")
+        conn_btn.connect("clicked", lambda b: _on_wifi_connect(self.app))
+        self.app.network_connect_button = conn_btn
+        button_box.append(conn_btn)
+        disconnect_btn = UIComponents.create_button("断开", "network-wireless-offline-symbolic")
+        disconnect_btn.set_sensitive(bool(self.app.nm.get_connected_wifi_ssid()))
+        disconnect_btn.connect("clicked", lambda b: _on_wifi_disconnect(self.app, self.app.nm.get_connected_wifi_ssid()))
+        self.app.network_disconnect_button = disconnect_btn
+        button_box.append(disconnect_btn)
+
         # Skip/Continue button
         skip_btn = UIComponents.create_button("继续" if self.is_online else "跳过", "go-next-symbolic")
+        self.app.network_next_button = skip_btn
         skip_btn.add_css_class("suggested-action")
-        skip_btn.connect("clicked", lambda b: self.app.show_page(2))
+        skip_btn.connect("clicked", lambda b: _leave_network(self.app, lambda: self.app.show_page(2), offline=not self.app.nm.is_online()))
         button_box.append(skip_btn)
+
+
+def _leave_network(app, action, offline=None):
+    if offline is not None:
+        app.nm.core.set_offline(offline)
+    for name in ('network_refresh_cancel', 'network_connect_cancel'):
+        pending = getattr(app, name, None)
+        if pending:
+            pending.set()
+    app.network_connect_token = None
+    app.connecting = False
+    app.wifi_list = None
+    action()
 
 
 def create_network_page(app):
@@ -189,6 +180,38 @@ def start_async_timezone_detection(app):
 
 
 def _scan_networks(app):
+    """Request a bounded shared-core refresh, never scan on the GTK thread."""
+    target = app.wifi_list
+    prior = getattr(app, 'network_refresh_cancel', None)
+    if prior:
+        prior.set()
+    def done(snapshot, error):
+        if app.wifi_list is not target:
+            return
+        if snapshot is not None:
+            if snapshot.internet is True:
+                message = "互联网可用，可以继续安装"
+                start_async_timezone_detection(app)
+            elif snapshot.attached:
+                message = "网络已连接，互联网可用性尚未确认"
+            else:
+                message = "尚未检测到活动连接；可选择 WiFi 或离线安装"
+            if snapshot.connected_ssid:
+                message += f"\n当前连接: {snapshot.connected_ssid}"
+            if snapshot.error:
+                message += f"\n{snapshot.error}"
+            app.network_status.set_text(message)
+            if hasattr(app, 'network_next_button'):
+                app.network_next_button.set_label("继续" if snapshot.internet is True else "跳过")
+                app.network_connect_button.set_label("重新连接" if snapshot.connected_ssid else "连接")
+                app.network_disconnect_button.set_sensitive(bool(snapshot.connected_ssid))
+        elif error:
+            app.network_status.set_text(error)
+        _render_networks(app)
+    app.network_refresh_cancel = app.nm.refresh_async(done, force=True)
+
+
+def _render_networks(app):
     """Scan and display WiFi networks"""
     if not app.nm.is_available():
         _add_no_nm_row(app)
@@ -204,12 +227,8 @@ def _scan_networks(app):
     # Scan networks
     networks = app.nm.scan_networks()
     
-    if not networks:
-        wifi_device = app.nm.get_wifi_device()
-        if not wifi_device:
-            _add_no_wifi_row(app)
-        else:
-            _add_no_networks_row(app)
+    if not networks and not app.nm.get_ethernet_devices():
+        _add_no_networks_row(app)
         return
     
     # Add WiFi rows
@@ -398,7 +417,12 @@ def _show_password_dialog(app, ap, ssid):
             print(f"[INFO] Password entered for {ssid}")
             _connect_to_network(app, ap, ssid, password)
         else:
-            print(f"[INFO] Password dialog canceled for {ssid}")
+            pending = getattr(app, 'network_connect_cancel', None)
+            if pending:
+                pending.set()
+            app.password_dialog = None
+            app.network_connect_token = None
+            app.connecting = False
     
     dialog = PasswordDialog(app, ssid, on_password_entered)
     app.password_dialog = dialog
@@ -408,6 +432,8 @@ def _show_password_dialog(app, ap, ssid):
 def _connect_to_network(app, ap, ssid, password):
     """Connect to WiFi network"""
     app.connecting = True
+    token = object()
+    app.network_connect_token = token
     
     # Set connecting state in dialog if exists
     if hasattr(app, 'password_dialog') and app.password_dialog:
@@ -416,41 +442,34 @@ def _connect_to_network(app, ap, ssid, password):
     print(f"[INFO] Connecting to: {ssid}")
     
     def on_connection_result(success, error_msg, result_ssid):
-        print(f"[INFO] Connection result: success={success}, ssid={result_ssid}")
+        if getattr(app, "network_connect_token", None) is not token:
+            return
         app.connecting = False
-        
         if hasattr(app, 'password_dialog') and app.password_dialog:
             if success:
                 app.password_dialog.close()
                 app.password_dialog = None
-                # Start async timezone detection after successful connection
-                start_async_timezone_detection(app)
-                # Refresh page after short delay to show connected status
-                GLib.timeout_add(500, lambda: app.show_page(1, add_to_history=False))
             else:
                 app.password_dialog.show_error(error_msg or "连接失败")
-        else:
-            # No dialog, just refresh page to show status
+        if app.wifi_list is not None:
             if success:
-                # Start async timezone detection after successful connection
-                start_async_timezone_detection(app)
-                GLib.timeout_add(500, lambda: app.show_page(1, add_to_history=False))
-            else:
-                print(f"[ERROR] Connection failed: {error_msg}")
-    
-    app.nm.connect_to_wifi(ap, ssid, password, on_connection_result)
+                _scan_networks(app)
+            elif not getattr(app, 'password_dialog', None):
+                app.network_status.set_text(error_msg or "连接失败")
+
+    app.network_connect_cancel = app.nm.connect_to_wifi(ap, ssid, password, on_connection_result)
 
 
 def _on_wifi_disconnect(app, ssid):
-    """Handle WiFi disconnect button"""
-    print(f"[INFO] Disconnecting from: {ssid}")
-    
+    """Disconnect only the selected current SSID, without asynchronous navigation."""
+    if not ssid:
+        return
+    target = app.wifi_list
     def on_disconnect_result(success, result_ssid):
-        print(f"[INFO] Disconnect result: success={success}, ssid={result_ssid}")
+        if app.wifi_list is not target or target is None:
+            return
         if success:
-            # Refresh page after short delay to show disconnected status
-            GLib.timeout_add(500, lambda: app.show_page(1, add_to_history=False))
+            _scan_networks(app)
         else:
-            print(f"[ERROR] Disconnect failed for {result_ssid}")
-    
-    app.nm.disconnect_wifi(ssid, on_disconnect_result)
+            app.network_status.set_text("断开失败或连接已变化，请刷新后重试")
+    app.network_connect_cancel = app.nm.disconnect_wifi(ssid, on_disconnect_result)

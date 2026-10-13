@@ -7,8 +7,10 @@ import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib
 import threading
-from typing import Optional, Callable, Dict, Any
+from typing import Optional
 from ...config import config
+from ...engine import EventKind
+from ...engine.session import InstallerSession
 
 
 class UIComponents:
@@ -250,6 +252,10 @@ class ExecutionPage(BasePage):
     Base class for pages that execute long-running commands and show progress.
     Used by bootstrap and install pages.
     """
+
+    # A second page must not start another worker while the first still owns
+    # the disk. This is a UI admission guard, not a process cancellation lock.
+    _execution_lock = threading.Lock()
     
     def __init__(self, app):
         super().__init__(app)
@@ -275,7 +281,11 @@ class ExecutionPage(BasePage):
         self.is_executing = False
         self.execution_completed = False
         self.execution_failed = False
+        self.execution_cancelled = False
         self.execution_thread: Optional[threading.Thread] = None
+        self.session: Optional[InstallerSession] = None
+        self._progress_pulse_id = None
+        self._cancel_requested = False
     
     def create_title(self) -> Optional[Gtk.Widget]:
         """Create page title - override to customize."""
@@ -360,12 +370,52 @@ class ExecutionPage(BasePage):
             else:
                 self.status_label.set_text(text)
     
-    def update_progress(self, fraction: float, text: str = ""):
-        """Update progress bar."""
+    def update_progress(self, fraction: Optional[float], text: str = ""):
+        """Render measured progress, or pulse when its ratio is unknown."""
         if self.progress_bar:
-            self.progress_bar.set_fraction(fraction)
-            if text:
-                self.progress_bar.set_text(text)
+            if fraction is None:
+                self.progress_bar.set_text(text or "进行中")
+                self.progress_bar.pulse()
+                if self._progress_pulse_id is None and self.is_executing:
+                    self._progress_pulse_id = GLib.timeout_add(120, self._pulse_progress)
+            else:
+                self._stop_progress_pulse()
+                self.progress_bar.set_fraction(max(0.0, min(1.0, fraction)))
+                if text:
+                    self.progress_bar.set_text(text)
+
+    def _pulse_progress(self):
+        if not self.is_executing or not self.progress_bar:
+            self._progress_pulse_id = None
+            return False
+        self.progress_bar.pulse()
+        return True
+
+    def _stop_progress_pulse(self):
+        if self._progress_pulse_id is not None:
+            GLib.source_remove(self._progress_pulse_id)
+            self._progress_pulse_id = None
+
+    def on_engine_event(self, event):
+        """Marshal the engine's UI-neutral events onto the GTK main loop."""
+        GLib.idle_add(self._render_engine_event, event)
+
+    def _render_engine_event(self, event):
+        if event.kind == EventKind.LOG and event.message:
+            self.append_log(event.message)
+        elif event.kind in (EventKind.STAGE, EventKind.STATE):
+            if event.message:
+                self.update_status(event.message, markup=False)
+                self.update_progress(None, event.message)
+            if event.kind == EventKind.STAGE and event.message:
+                self.append_log(f"[stage:{event.stage}] {event.message}\n")
+        elif event.kind == EventKind.PROGRESS:
+            self.update_progress(event.ratio, event.message)
+            if event.message:
+                self.update_status(event.message, markup=False)
+        # Terminal UI comes from run_*'s explicit result after all lifecycle
+        # work returns, never from a cancellation request or subprocess event.
+        return False
     
     def show_buttons(self, back: bool = False, cancel: bool = False, exit: bool = False, start: bool = False):
         """Show/hide buttons."""
@@ -380,14 +430,29 @@ class ExecutionPage(BasePage):
     
     def on_back_clicked(self, button):
         """Handle back button click."""
-        self.app.go_back()
+        if not self.is_executing:
+            self.app.go_back()
     
     def on_cancel_clicked(self, button):
-        """Handle cancel button click - override to implement cancellation."""
-        pass
+        """Request safe cancellation; only a worker result may finish the UI."""
+        if not self.is_executing or self.session is None or self._cancel_requested:
+            return
+        status = self.session.cancel()
+        self._cancel_requested = True
+        if self.cancel_btn:
+            self.cancel_btn.set_sensitive(False)
+        if status == "deferred":
+            message = "已请求取消，正在等待当前操作安全结束..."
+        else:
+            message = "已请求取消，正在等待执行结果..."
+        self.update_status(message, markup=False)
+        self.update_progress(None, message)
+        self.append_log(f"\n{message}\n")
     
     def on_exit_clicked(self, button):
         """Handle exit button click - go to complete page with CANCELLED status."""
+        if self.is_executing:
+            return
         from ..pages.complete import CompletePage
         print(f"[{self.__class__.__name__}] User requested exit")
         self.app.show_complete_page(
@@ -397,30 +462,62 @@ class ExecutionPage(BasePage):
         )
     
     def on_start_clicked(self, button):
-        """Handle start button click - override to implement execution start."""
-        pass
+        """Handle start/retry button click."""
+        self.start_execution()
     
     def start_execution(self):
         """Start the execution in a background thread."""
         if self.is_executing:
             return
+
+        if not ExecutionPage._execution_lock.acquire(blocking=False):
+            self.append_log("[警告] 另一项安装操作仍在执行，请等待其结束。\n")
+            return
+
+        # Construct before starting the worker: a cancel click between these
+        # two steps must be retained and prevent a command from starting.
+        try:
+            self.session = InstallerSession(on_event=self.on_engine_event)
+        except Exception as exc:
+            ExecutionPage._execution_lock.release()
+            self.on_execution_error(str(exc))
+            return
         
         self.is_executing = True
         self.execution_completed = False
         self.execution_failed = False
+        self.execution_cancelled = False
+        self._cancel_requested = False
+        self.app._active_execution_page = self
         
         # Update UI
         self.show_buttons(back=False, cancel=True, exit=False, start=False)
+        if self.cancel_btn:
+            self.cancel_btn.set_sensitive(True)
+        if self.continue_btn:
+            self.continue_btn.set_visible(False)
         self.update_status(f'<span size="large">正在执行...</span>')
-        self.update_progress(0.0, "进行中")
+        self.update_progress(None, "进行中")
         
         # Clear log
         if self.log_buffer:
             self.log_buffer.set_text("")
         
         # Start execution thread
-        self.execution_thread = threading.Thread(target=self.execute, daemon=True)
-        self.execution_thread.start()
+        self.execution_thread = threading.Thread(target=self._run_execution, daemon=True)
+        try:
+            self.execution_thread.start()
+        except Exception as exc:
+            ExecutionPage._execution_lock.release()
+            self.on_execution_error(str(exc))
+
+    def _run_execution(self):
+        try:
+            self.execute()
+        except Exception as exc:
+            self.on_execution_error(str(exc))
+        finally:
+            ExecutionPage._execution_lock.release()
     
     def execute(self):
         """
@@ -436,6 +533,8 @@ class ExecutionPage(BasePage):
         """
         self.is_executing = False
         self.execution_completed = True
+        self.execution_failed = False
+        self.execution_cancelled = False
         
         GLib.idle_add(self._update_ui_on_success)
     
@@ -469,12 +568,14 @@ class ExecutionPage(BasePage):
         """
         self.is_executing = False
         self.execution_failed = True
+        self.execution_completed = False
+        self.execution_cancelled = False
         
         GLib.idle_add(self._update_ui_on_error, error_msg)
     
     def _update_ui_on_error(self, error_msg: str):
         """Update UI on error."""
-        self.update_status(f'<span size="large" foreground="red" weight="bold">错误: {error_msg}</span>')
+        self.update_status(f'错误: {error_msg}', markup=False)
         self.update_progress(0.0, "失败")
         self.append_log(f"\n{'='*60}\n")
         self.append_log(f"✗ 执行失败: {error_msg}\n")
@@ -502,6 +603,25 @@ class ExecutionPage(BasePage):
                 if label_widget:
                     label_widget.set_text("重试")
         
+        return False
+
+    def on_execution_cancelled(self):
+        """Called only after the engine confirms a terminal cancelled result."""
+        self.is_executing = False
+        self.execution_completed = False
+        self.execution_failed = False
+        self.execution_cancelled = True
+        GLib.idle_add(self._update_ui_on_cancelled)
+
+    def _update_ui_on_cancelled(self):
+        self._stop_progress_pulse()
+        self.update_status("操作已取消", markup=False)
+        if self.progress_bar:
+            self.progress_bar.set_text("已取消")
+        self.append_log("\n[已取消] 执行已停止；磁盘状态以日志为准。\n")
+        self.show_buttons(back=True, cancel=False, exit=True, start=True)
+        if self.continue_btn:
+            self.continue_btn.set_visible(False)
         return False
     
     def on_continue_clicked(self, button):

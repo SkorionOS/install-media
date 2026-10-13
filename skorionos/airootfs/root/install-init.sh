@@ -190,9 +190,6 @@ setup_controller_support
 
 # Prefer Textual TUI (InstallEngine); fall back to classic dialog on failure/missing.
 run_text_installer() {
-    check_internet_connection
-    [ "$OFFLINE_MODE" != "true" ] && check_and_update_install_script
-
     if [ -z "${INSTALLER_FORCE_CLASSIC_TEXT:-}" ] \
         && [ -x /usr/local/bin/installer-tui ] \
         && python3 -c "import textual" 2>/dev/null; then
@@ -202,6 +199,8 @@ run_text_installer() {
         fi
         echo "Textual TUI 退出异常，回退到经典文本安装器..."
     fi
+    check_internet_connection
+    [ "$OFFLINE_MODE" != "true" ] && check_and_update_install_script
     "$INSTALL_SCRIPT"
     exit $?
 }

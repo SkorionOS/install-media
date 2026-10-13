@@ -345,6 +345,8 @@ class InstallerApp(Gtk.ApplicationWindow):
         self.set_default_size(config.windows_width, config.windows_height)
         self.set_size_request(config.windows_width, config.windows_height)  # Force minimum/maximum size
         self.set_resizable(False)  # Prevent user resizing
+        self._active_execution_page = None
+        self.connect("close-request", self.on_close_request)
         
         # Navigation state
         self.current_page = 0
@@ -407,6 +409,18 @@ class InstallerApp(Gtk.ApplicationWindow):
         controller = Gtk.EventControllerKey()
         controller.connect("key-pressed", self.on_key_pressed)
         self.add_controller(controller)
+
+    def _request_active_cancellation(self):
+        """Keep the window and active worker together until its terminal result."""
+        page = self._active_execution_page
+        if page is None or not page.is_executing:
+            return False
+        page.on_cancel_clicked(None)
+        return True
+
+    def on_close_request(self, window):
+        """A window close requests safe cancellation while work is active."""
+        return self._request_active_cancellation()
     
     def on_key_pressed(self, controller, keyval, keycode, state):
         """Handle keyboard input"""
@@ -480,6 +494,9 @@ class InstallerApp(Gtk.ApplicationWindow):
     
     def go_back(self):
         """Go back to previous page"""
+        # Escape reaches this method directly, bypassing a page's buttons.
+        if self._request_active_cancellation():
+            return
         if self.page_history:
             prev_page = self.page_history.pop()
             print(f"[NAV] Going back to page {prev_page}")

@@ -125,7 +125,7 @@ class PasswordDialog:
         Args:
             connecting: True if connecting, False otherwise
         """
-        self.cancel_btn.set_sensitive(not connecting)
+        self.cancel_btn.set_sensitive(True)
         self.connect_btn.set_sensitive(not connecting)
         self.entry.set_sensitive(not connecting)
         
@@ -145,7 +145,7 @@ class PasswordDialog:
         Args:
             message: Error message to display
         """
-        self.status_label.set_markup(f'<span foreground="red">{message}</span>')
+        self.status_label.set_text(message)
         self.cancel_btn.set_sensitive(True)
         self.connect_btn.set_sensitive(True)
         self.entry.set_sensitive(True)

@@ -241,8 +241,7 @@ show_upload_dialog() {
     # 后台上传
     {
         sleep 1  # 确保dialog完全启动
-        fpaste_url=$(cat $LOG_FILE | fpaste 2>/dev/null)
-        if [ -n "${fpaste_url}" ]; then
+        if fpaste_url=$(PYTHONPATH=/usr/local/lib python3 -m installer.backend.log_utils "$LOG_FILE" 2>/dev/null); then
             echo "$fpaste_url" > /tmp/upload_result
         fi
         echo "done" > /tmp/upload_status
@@ -361,11 +360,11 @@ finish_install() {
     else
       # 命令行模式：简单的带超时上传
       echo -e "安装结束${msg}\n正在上传日志..."
-      if timeout 5 bash -c 'fpaste_url=$(cat '$LOG_FILE' | fpaste 2>/dev/null); echo $fpaste_url' > /tmp/upload_result 2>/dev/null; then
+      if PYTHONPATH=/usr/local/lib python3 -m installer.backend.log_utils "$LOG_FILE" > /tmp/upload_result 2>/dev/null; then
           fpaste_msg="\n$LOG_FILE 日志已上传至 $(cat /tmp/upload_result)"
           rm -f /tmp/upload_result
       else
-          fpaste_msg="\n日志上传超时，可稍后手动上传 $LOG_FILE"
+          fpaste_msg="\n日志上传失败或超时，请保留本地日志 $LOG_FILE"
       fi
       
       # 命令行显示错误信息，提示用户查看日志。检测用户输入，y重启，n退出，r执行 ~/installer-text.sh 重新安装

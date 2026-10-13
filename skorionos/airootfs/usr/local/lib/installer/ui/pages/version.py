@@ -3,10 +3,11 @@ Version selection page (Install mode, Channel, Desktop, NVIDIA driver)
 """
 import gi
 gi.require_version('Gtk', '4.0')
-from gi.repository import Gtk
+from gi.repository import Gtk, GLib
 
 from ...config import config
 from ...flow import copy as flow_copy
+from ...network.core import get_network_service
 from ..components.base import BasePage, UIComponents
 
 
@@ -28,6 +29,18 @@ class VersionPage(BasePage):
         
         self.config_label = None
         self.dynamic_content_box = None
+        self.online_btn = None
+        self.network_status_label = None
+        self.network_service = get_network_service()
+        self._network_refresh_cancel = None
+        self._network_refresh_generation = 0
+
+    def create(self) -> Gtk.Box:
+        page_box = super().create()
+        # A late worker callback must not update a page after navigation.
+        page_box.connect("unmap", lambda *_args: self._cancel_network_refresh())
+        self._refresh_network_status()
+        return page_box
     
     def create_title(self) -> Gtk.Widget:
         """Create title with icon."""
@@ -68,11 +81,6 @@ class VersionPage(BasePage):
             and len(self.app.local_frzr_files) > 0
         )
         
-        # Check network status
-        is_network_online = False
-        if hasattr(self.app, 'nm') and self.app.nm:
-            is_network_online = self.app.nm.is_online()
-        
         # Container (no info-box styling)
         container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=config.scaled(8))
         container.set_halign(Gtk.Align.CENTER)
@@ -90,39 +98,35 @@ class VersionPage(BasePage):
         # Buttons
         buttons_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=config.scaled(30))
         
-        # Online option (disable if offline)
-        online_btn = Gtk.CheckButton(label="在线安装")
-        if is_network_online:
-            online_btn.set_active(self.app.version_selections['install_mode'] == 'online')
-            online_btn.connect("toggled", lambda b: self._on_install_mode_changed('online') if b.get_active() else None)
-        else:
-            online_btn.set_sensitive(False)
-            online_btn.set_tooltip_text("未检测到网络连接")
-            # Keep online selected when there is no local image so Continue
-            # opens the same offline message as TUI (do not silently switch).
-            if has_local_files and self.app.version_selections['install_mode'] == 'online':
-                self.app.version_selections['install_mode'] = 'local'
-        buttons_box.append(online_btn)
-        
-        first_btn = online_btn
-        
-        # Local option (always show, but disabled if no local files)
+        # Cache misses and stale negative observations do not disable a user
+        # choice. The shared session performs a fresh check before deployment.
+        self.online_btn = Gtk.CheckButton(label="在线安装")
+        self.online_btn.set_active(self.app.version_selections['install_mode'] == 'online')
+        self.online_btn.connect(
+            "toggled", lambda b: self._on_install_mode_changed('online') if b.get_active() else None,
+        )
+        buttons_box.append(self.online_btn)
+
         local_btn = Gtk.CheckButton(label="本地安装")
-        local_btn.set_group(first_btn)
+        local_btn.set_group(self.online_btn)
         if has_local_files:
-            # Auto-select local if offline or already selected
-            if not is_network_online or self.app.version_selections['install_mode'] == 'local':
-                local_btn.set_active(True)
-                self.app.version_selections['install_mode'] = 'local'
-            local_btn.connect("toggled", lambda b: self._on_install_mode_changed('local') if b.get_active() else None)
+            local_btn.set_active(self.app.version_selections['install_mode'] == 'local')
+            local_btn.connect(
+                "toggled", lambda b: self._on_install_mode_changed('local') if b.get_active() else None,
+            )
         else:
             local_btn.set_sensitive(False)
             local_btn.set_tooltip_text("没有检测到本地安装文件")
         buttons_box.append(local_btn)
-        
+
         mode_row.append(buttons_box)
         container.append(mode_row)
-        
+
+        self.network_status_label = Gtk.Label()
+        self.network_status_label.set_wrap(True)
+        container.append(self.network_status_label)
+        self._render_network_status(self.network_service.snapshot)
+
         # Row 2: Current config + Advanced options
         config_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=config.scaled(30))
         config_row.set_halign(Gtk.Align.CENTER)
@@ -143,11 +147,69 @@ class VersionPage(BasePage):
         
         return container
     
+    def _cancel_network_refresh(self):
+        self._network_refresh_generation += 1
+        if self._network_refresh_cancel is not None:
+            self._network_refresh_cancel.set()
+            self._network_refresh_cancel = None
+
+    def _refresh_network_status(self):
+        self._cancel_network_refresh()
+        generation = self._network_refresh_generation
+        snapshot = self.network_service.snapshot
+        self._render_network_status(snapshot)
+        if snapshot.offline:
+            return
+
+        def refreshed(snapshot, error):
+            GLib.idle_add(self._finish_network_refresh, generation, snapshot, error)
+
+        try:
+            self._network_refresh_cancel = self.network_service.refresh_async(refreshed, force=True)
+        except Exception as exc:
+            self._finish_network_refresh(generation, None, str(exc))
+
+    def _finish_network_refresh(self, generation, snapshot, error):
+        if generation != self._network_refresh_generation:
+            return False
+        self._network_refresh_cancel = None
+        if snapshot is not None:
+            self._render_network_status(snapshot)
+        elif error and self.network_status_label:
+            self.network_status_label.set_text("网络状态检测未完成；开始在线安装时会重新检查。")
+        return False
+
+    def _render_network_status(self, snapshot):
+        if snapshot.offline:
+            message = "您已选择离线；选择在线安装后将重新检查网络。"
+        elif snapshot.source_reachable is True:
+            message = "网络探测地址可达；安装时会确认实际下载源。"
+        elif snapshot.internet is False:
+            message = "当前未检测到互联网连接；仍可选择在线安装并重新检查。"
+        elif snapshot.source_reachable is False:
+            message = "网络探测地址暂不可达；安装时会重新检查。"
+        elif snapshot.internet is True:
+            message = "互联网连接正常；安装时会确认实际下载源。"
+        else:
+            message = "网络状态尚未确认；在线安装选项仍可选择。"
+        if self.network_status_label:
+            self.network_status_label.set_text(message)
+        if self.online_btn:
+            self.online_btn.set_sensitive(True)
+            self.online_btn.set_tooltip_text(message)
+
     def _on_install_mode_changed(self, mode):
         """Handle install mode change."""
         print(f"[VERSION] install_mode = {mode}")
         self.app.version_selections['install_mode'] = mode
-        
+        if mode == 'online':
+            # Only a deliberate selection clears offline intent, never the
+            # initial set_active() used to restore the user's configuration.
+            self.network_service.set_offline(False)
+            self._refresh_network_status()
+        else:
+            self._cancel_network_refresh()
+
         # Update dynamic content
         self._update_dynamic_content()
         
@@ -417,33 +479,14 @@ class VersionPage(BasePage):
         """Handle continue button."""
         mode = self.app.version_selections.get('install_mode', 'online')
         
-        # Validate network requirement for online install
         if mode == 'online':
-            is_online = False
-            if hasattr(self.app, 'nm') and self.app.nm:
-                is_online = self.app.nm.is_online()
-            
-            if not is_online:
-                # Show error page using MessagePage
-                from .message import MessagePage
-                if not hasattr(self.app, '_message_page') or not self.app._message_page:
-                    self.app._message_page = MessagePage(self.app)
-                
-                self.app._message_page.configure(
-                    message_type=MessagePage.TYPE_ERROR,
-                    icon="network-error-symbolic",
-                    title=flow_copy.NETWORK_OFFLINE_TITLE,
-                    color="red",
-                    main_msg=flow_copy.NETWORK_OFFLINE_MSG,
-                    details=[flow_copy.NETWORK_OFFLINE_DETAIL],
-                    buttons=[
-                        ("返回", "go-previous-symbolic", lambda b: self.app.go_back(), None)
-                    ]
-                )
-                
-                self.app.show_page('message')
-                return
-        
+            # Pressing Start with online selected is an explicit online intent,
+            # including when this radio button was already active on entry.
+            self.network_service.set_offline(False)
+        self._cancel_network_refresh()
+        # Cached unknown/negative state is advisory; the shared session owns
+        # the fresh connectivity decision and keeps blocking work off GTK.
+
         target = self._build_target(self.app.version_selections)
         print(f"[VERSION] Selected target: {target}")
         

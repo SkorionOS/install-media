@@ -29,3 +29,5 @@ __all__ = [
     "CommandRunner",
     "RunResult",
 ]
+
+from .session import InstallerSession

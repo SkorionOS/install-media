@@ -232,8 +232,8 @@ def _on_continue(app):
 
 
 def _apply_frzr_gate(app, disk, gate):
-    if gate.step == "incomplete":
-        _show_cleanup_dialog(app, disk)
+    if gate.step in ("incomplete", "unknown", "ambiguous"):
+        _show_cleanup_dialog(app, disk, gate.step)
         return
     app.has_existing_installation = gate.has_existing
     app.show_page("mode")
@@ -350,29 +350,19 @@ def _show_mode_dialog(app, disk):
     dialog.present()
 
 
-def _show_cleanup_dialog(app, disk):
-    """Show cleanup dialog for incomplete installation"""
-    # Use MessagePage for unified UI
+def _show_cleanup_dialog(app, disk, status="incomplete"):
+    """Blocked until a precise, reviewed partition cleanup plan is supported."""
     if not hasattr(app, '_message_page') or not app._message_page:
         app._message_page = MessagePage(app)
-    
     app._message_page.configure(
-        message_type=MessagePage.TYPE_WARNING,
-        icon="dialog-warning-symbolic",
-        title=flow_copy.INCOMPLETE_TITLE,
-        color="orange",
-        main_msg=flow_copy.INCOMPLETE_MSG.format(disk=disk),
-        details=[
-            "这可能是之前安装失败的结果。",
-            "建议清理残留分区后重新安装。"
-        ],
-        question="是否清理残留分区？",
-        buttons=[
-            ("取消", "process-stop-symbolic", lambda b: app.go_back(), None),
-            ("清理", "edit-clear-symbolic", lambda b: _show_mode_dialog(app, disk), "suggested-action"),
-        ]
+        message_type=MessagePage.TYPE_WARNING, icon="dialog-warning-symbolic",
+        title="安装检测未通过", color="orange",
+        main_msg=f"磁盘 {disk} 检测状态：{status}。已阻止安装。",
+        details=["残留分区可能包含 frzr_home 或根分区中的个人数据。",
+                 "请先核实磁盘与分区身份并备份；不会自动清理。"],
+        question="请返回检查所选磁盘。",
+        buttons=[("返回", "go-previous-symbolic", lambda b: app.go_back(), None)],
     )
-    
     app.show_page('message')
 
 

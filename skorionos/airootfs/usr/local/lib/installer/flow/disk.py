@@ -37,8 +37,8 @@ def after_disk_selected(disk: str, *, skip_safety: bool | None = None) -> DiskCo
         forced = os.environ.get("INSTALLER_SIM_FRZR", "").strip()
         if forced == "complete":
             return DiskContinue("mode", has_existing=True)
-        if forced == "incomplete":
-            return DiskContinue("incomplete")
+        if forced in ("incomplete", "unknown", "ambiguous"):
+            return DiskContinue(forced)
         return DiskContinue("mode", has_existing=False)
 
     from ..backend.disk_utils import (
@@ -61,8 +61,8 @@ def after_frzr_check(disk: str) -> DiskContinue:
         forced = os.environ.get("INSTALLER_SIM_FRZR", "").strip()
         if forced == "complete":
             return DiskContinue("mode", has_existing=True)
-        if forced == "incomplete":
-            return DiskContinue("incomplete")
+        if forced in ("incomplete", "unknown", "ambiguous"):
+            return DiskContinue(forced)
         return DiskContinue("mode", has_existing=False)
 
     from ..backend.disk_utils import check_existing_frzr_installation
@@ -70,8 +70,8 @@ def after_frzr_check(disk: str) -> DiskContinue:
     status = check_existing_frzr_installation(disk)
     if status == "complete":
         return DiskContinue("mode", has_existing=True)
-    if status == "incomplete":
-        return DiskContinue("incomplete")
+    if status in ("incomplete", "unknown", "ambiguous"):
+        return DiskContinue(status)
     return DiskContinue("mode", has_existing=False)
 
 

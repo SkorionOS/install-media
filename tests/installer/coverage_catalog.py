@@ -101,9 +101,9 @@ CASES: tuple[Case, ...] = (
     ),
     Case(
         id="fresh_offline_version",
-        title="online install while offline shows network-offline message",
+        title="explicit online attempt performs fresh session check despite stale offline state",
         env={"INSTALLER_SIM_MODE": "fresh", "INSTALLER_SIM_ONLINE": "0"},
-        gui_pages=("version", "message"),
+        gui_pages=("version", "install"),
         path=(
             _W,
             _N,
@@ -112,15 +112,7 @@ CASES: tuple[Case, ...] = (
             ("click:#go", Expect("BootstrapScreen")),
             ("wait_exec", Expect("BootstrapScreen")),
             ("click:#next", Expect("VersionScreen")),
-            (
-                "click:#next",
-                Expect(
-                    "ProductMessageScreen",
-                    step="offline",
-                    copy="在线安装需要稳定的网络连接",
-                    shot="msg_offline",
-                ),
-            ),
+            ("click:#next", Expect("InstallScreen", plan={"source": "online"})),
         ),
     ),
     Case(
@@ -312,9 +304,9 @@ CASES: tuple[Case, ...] = (
     ),
     Case(
         id="disk_incomplete",
-        title="incomplete frzr cleanup then mode without repair",
+        title="incomplete frzr blocks installation without automatic cleanup",
         env={"INSTALLER_SIM_FRZR": "incomplete", "INSTALLER_SIM_ONLINE": "1"},
-        gui_pages=("disk", "message", "mode"),
+        gui_pages=("disk", "message"),
         path=(
             _W,
             _N,
@@ -323,12 +315,23 @@ CASES: tuple[Case, ...] = (
                 Expect(
                     "ProductMessageScreen",
                     step="incomplete",
-                    copy="不完整的 frzr",
-                    buttons=("back", "next"),
+                    copy="安装检测未通过",
+                    buttons=("back",),
                 ),
             ),
-            ("click:#next", Expect("ModeScreen", widgets=("#mode_fresh", "#mode_dual"))),
         ),
+    ),
+    Case(
+        id="disk_unknown", title="failed inventory blocks installation",
+        env={"INSTALLER_SIM_FRZR": "unknown", "INSTALLER_SIM_ONLINE": "1"},
+        gui_pages=("disk", "message"),
+        path=(_W, _N, ("click:#next", Expect("ProductMessageScreen", step="unknown", buttons=("back",)))),
+    ),
+    Case(
+        id="disk_ambiguous", title="ambiguous identity blocks installation",
+        env={"INSTALLER_SIM_FRZR": "ambiguous", "INSTALLER_SIM_ONLINE": "1"},
+        gui_pages=("disk", "message"),
+        path=(_W, _N, ("click:#next", Expect("ProductMessageScreen", step="ambiguous", buttons=("back",)))),
     ),
     Case(
         id="cancel_mode_exit",
@@ -451,7 +454,7 @@ REQUIRED_SCREENS = {
     "CompleteScreen",
 }
 
-REQUIRED_MESSAGE_STEPS = {"too_small", "external", "incomplete", "no_shrink", "offline"}
+REQUIRED_MESSAGE_STEPS = {"too_small", "external", "incomplete", "unknown", "ambiguous", "no_shrink"}
 REQUIRED_COMPLETE_STATUS = {"success", "cancelled", "failed"}
 REQUIRED_CONFIRM_SHAPES = {
     "confirm_fresh",
@@ -502,7 +505,6 @@ UNIQUE_SHOTS = {
     "msg_external",
     "msg_incomplete",
     "msg_no_shrink",
-    "msg_offline",
     "mode",
     "mode_repair",
     "partition_adjust",

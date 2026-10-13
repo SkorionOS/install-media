@@ -31,6 +31,9 @@ class InstallPlan:
     advanced: dict[str, Any] = field(default_factory=dict)
     timezone: Optional[str] = None
     username: str = "gamer"
+    cleanup_disk: Optional[str] = None
+    cleanup_partitions: tuple[tuple[str, str], ...] = ()
+    cleanup_includes_home: bool = False
 
     def disk_path(self) -> str:
         if not self.disk:
@@ -45,6 +48,17 @@ class InstallPlan:
         errors: list[str] = []
         if not self.disk:
             errors.append("disk is required")
+        if self.disk:
+            from .detection import disk_path
+            try:
+                disk_path(self.disk)
+            except ValueError as exc:
+                errors.append(str(exc))
+        if self.cleanup_partitions:
+            if self.cleanup_disk != self.disk_path():
+                errors.append("cleanup authorization must name the selected disk")
+            if any(not path.startswith("/dev/") or not uuid or any(c in path + uuid for c in "\n|\r") for path, uuid in self.cleanup_partitions):
+                errors.append("cleanup authorization requires exact partition paths and PARTUUIDs")
         if self.mode not in ("repair", "fresh", "dual"):
             errors.append(f"invalid mode: {self.mode!r}")
         if self.mode == "dual":

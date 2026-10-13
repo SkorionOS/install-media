@@ -297,7 +297,10 @@ def test_tui_wifi_connect_sim(monkeypatch):
                 if os.environ.get("INSTALLER_SIM_WIFI_SSID") == "Skorion-Guest":
                     break
             assert os.environ.get("INSTALLER_SIM_WIFI_SSID") == "Skorion-Guest"
-            assert os.environ.get("INSTALLER_SIM_ONLINE") == "1"
+            # Association is not proof of internet access. The simulator now
+            # models these independently, matching the real shared core.
+            assert os.environ.get("INSTALLER_SIM_ONLINE") == "0"
+            assert app.screen._wifi.snapshot.attached
             # Secured AP → password screen, then connect
             app.screen.query_one("#wifi_list", OptionList).focus()
             await pilot.press("down")
@@ -466,3 +469,157 @@ def test_tui_sim_mode_dual_lists_partitions(monkeypatch):
             assert app.screen.query_one("#dual_shrink", RadioButton)
 
     asyncio.run(_run())
+
+
+def test_complete_upload_retry_and_late_callback(tmp_path, monkeypatch):
+    """Real Textual widgets + real shared uploader; network transport is stubbed."""
+    import threading
+    from installer.backend import log_utils
+    from installer.flow import env
+    from installer.tui.app import InstallerTui, CompleteScreen
+    from textual.widgets import Button, Static
+
+    path = tmp_path / 'complete.log'
+    path.write_text('test install completed\n')
+    monkeypatch.setenv('INSTALLER_LOG_FILE', str(path))
+    monkeypatch.setattr(env, 'skip_power_actions', lambda: False)
+    gates = [threading.Event(), threading.Event()]
+    calls = []
+    def upload(_path):
+        index = len(calls)
+        calls.append(_path)
+        assert gates[index].wait(5)
+        return None if index == 0 else 'https://paste.centos.org/view/1234abcd'
+    monkeypatch.setattr(log_utils, 'upload_log_to_fpaste', upload)
+
+    async def run():
+        app = InstallerTui()
+        async with app.run_test(size=(120, 48)) as pilot:
+            screen = CompleteScreen('failed')
+            await app.push_screen(screen)
+            await pilot.pause()
+            uploader = screen.uploader
+            assert len(calls) == 1
+            screen._start_upload()
+            assert len(calls) == 1
+            gates[0].set()
+            for _ in range(30):
+                await pilot.pause(.02)
+                if screen.query_one('#retry-upload', Button).display:
+                    break
+            retry = screen.query_one('#retry-upload', Button)
+            assert retry.display and not retry.disabled
+            assert '失败' in str(screen.query_one('#upload-status', Static).render())
+            await _activate(pilot, app, '#retry-upload')
+            assert screen.uploader is uploader
+            assert retry.disabled
+            assert len(calls) == 2
+            screen._start_upload()
+            assert len(calls) == 2
+            gates[1].set()
+            for _ in range(30):
+                await pilot.pause(.02)
+                if not retry.display:
+                    break
+            assert not retry.display
+            assert 'https://paste.centos.org/view/1234abcd' in str(screen.query_one('#upload-status', Static).render())
+            screen._start_upload()
+            assert len(calls) == 2
+            before = str(screen.query_one('#upload-status', Static).render())
+            await _activate(pilot, app, '#reinstall')
+            screen._finish_upload(None)
+            assert not screen._upload_active
+            assert before.endswith('1234abcd') or '1234abcd' in before
+    try:
+        asyncio.run(run())
+    finally:
+        for gate in gates:
+            gate.set()
+
+
+def test_complete_upload_suspended_and_abandoned(tmp_path, monkeypatch):
+    import threading
+    from installer.backend import log_utils
+    from installer.flow import env
+    from installer.tui.app import InstallerTui, CompleteScreen
+    from textual.screen import Screen
+    from textual.widgets import Button, Static
+    log = tmp_path / 'late.log'
+    log.write_text('safe synthetic log')
+    monkeypatch.setenv('INSTALLER_LOG_FILE', str(log))
+    monkeypatch.setattr(env, 'skip_power_actions', lambda: False)
+    release = threading.Event()
+    calls = []
+    def upload(path):
+        calls.append(path)
+        assert release.wait(5)
+        return None
+    monkeypatch.setattr(log_utils, 'upload_log_to_fpaste', upload)
+    async def run():
+        app = InstallerTui()
+        async with app.run_test(size=(120, 48)) as pilot:
+            screen = CompleteScreen('failed')
+            await app.push_screen(screen)
+            await pilot.pause()
+            status = screen.query_one('#upload-status', Static)
+            before = str(status.render())
+            await app.push_screen(Screen())
+            await pilot.pause()
+            release.set()
+            for _ in range(30):
+                await pilot.pause(.02)
+                if not screen.uploader.is_uploading:
+                    break
+            assert str(status.render()) == before
+            app.pop_screen()
+            await pilot.pause()
+            assert screen.query_one('#retry-upload', Button).display
+            assert screen._upload_active
+            await _activate(pilot, app, '#reinstall')
+            screen._finish_upload('https://paste.centos.org/view/1234abcd')
+            assert not screen._upload_active
+            assert '1234abcd' not in str(status.render())
+            assert len(calls) == 1
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+
+
+def test_complete_upload_mount_during_child_teardown(tmp_path, monkeypatch):
+    """Deterministically model children detached before a queued Mount handler."""
+    from installer.backend import log_utils
+    from installer.flow import env
+    from installer.tui.app import InstallerTui, CompleteScreen
+    from textual.widgets import Static, Button
+    path = tmp_path / 'teardown.log'
+    path.write_text('synthetic log')
+    monkeypatch.setenv('INSTALLER_LOG_FILE', str(path))
+    calls = []
+    monkeypatch.setattr(log_utils, 'upload_log_to_fpaste', lambda path: calls.append(path))
+
+    class TeardownCompleteScreen(CompleteScreen):
+        async def on_mount(self):
+            # Textual may still dispatch Mount during app shutdown after pruning
+            # descendants. Exercise that exact condition without timing sleeps.
+            await self.query_one('#upload-status', Static).remove()
+            await self.query_one('#retry-upload', Button).remove()
+            super().on_mount()
+
+    async def run():
+        app = InstallerTui()
+        async with app.run_test(size=(120, 48)) as pilot:
+            for skip in (True, False):
+                monkeypatch.setattr(env, 'skip_power_actions', lambda: skip)
+                screen = TeardownCompleteScreen('cancelled')
+                await app.push_screen(screen)
+                await pilot.pause()
+                assert not screen._upload_view_ready()
+                assert screen.uploader is None
+                screen._start_upload()
+                screen._finish_upload('https://paste.centos.org/view/1234abcd')
+                screen._set_upload_line('late callback')
+                assert not calls
+                app.pop_screen()
+                await pilot.pause()
+    asyncio.run(run())

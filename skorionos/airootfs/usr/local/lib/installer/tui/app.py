@@ -71,8 +71,7 @@ SKORION_CONSOLE = Theme(
 )
 
 from installer.engine import (
-    BootstrapService,
-    DeployService,
+    InstallerSession,
     EventKind,
     InstallPlan,
     ProgressEvent,
@@ -1182,6 +1181,15 @@ class WelcomeScreen(WizardScreen):
     def on_next(self) -> None:
         self.app.push_screen(NetworkScreen())
 
+def _dispatch_worker_ui(app, callback) -> None:
+    """Use a captured app: detached screens cannot resolve self.app safely."""
+    try:
+        app.call_from_thread(callback)
+    except RuntimeError:
+        # The owning app may have closed after a bounded network operation.
+        pass
+
+
 class WifiPasswordScreen(Screen):
     """WiFi password — gamepad D-pad, no Tab (掌机)."""
 
@@ -1226,6 +1234,7 @@ class WifiPasswordScreen(Screen):
             )
 
     def on_mount(self) -> None:
+        self._dismissed = False
         self.query_one("#wifi_password", Input).focus()
         if _sim_auto():
             _capture_when_ready(self, "wifi_password")
@@ -1294,7 +1303,14 @@ class WifiPasswordScreen(Screen):
             return
         self._pad_step(1)
 
+    def on_unmount(self) -> None:
+        self._dismissed = True
+        pending = getattr(self, '_connect_cancel', None)
+        if pending:
+            pending.set()
+
     def action_cancel(self) -> None:
+        self.on_unmount()
         self.app.pop_screen()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
@@ -1318,14 +1334,19 @@ class WifiPasswordScreen(Screen):
         self.query_one("#wifi_status", Static).update("正在连接…")
         self.query_one("#connect", Button).disabled = True
 
+        app = self.app
+
         def done(ok: bool, err: Optional[str], ssid: str) -> None:
             def ui() -> None:
+                if not self.is_mounted or getattr(self, '_dismissed', False):
+                    return
                 self._busy = False
                 try:
                     self.query_one("#connect", Button).disabled = False
                 except Exception:
                     pass
                 if ok:
+                    self._dismissed = True
                     self.app.pop_screen()
                     try:
                         net = self.app.screen
@@ -1339,9 +1360,9 @@ class WifiPasswordScreen(Screen):
                     )
                     self.query_one("#wifi_password", Input).focus()
 
-            self.app.call_from_thread(ui)
+            _dispatch_worker_ui(app, ui)
 
-        self._wifi.connect(self._net, password, done)
+        self._connect_cancel = self._wifi.connect(self._net, password, done)
 
 
 class NetworkScreen(WizardScreen):
@@ -1405,7 +1426,30 @@ class NetworkScreen(WizardScreen):
             return
         super()._sim_go()
 
+    def on_unmount(self) -> None:
+        self._refresh_generation = getattr(self, '_refresh_generation', 0) + 1
+        for name in ('_refresh_cancel', '_connect_cancel'):
+            pending = getattr(self, name, None)
+            if pending:
+                pending.set()
+
     def reload_networks(self, announce: bool = False, focus_next: bool = False) -> None:
+        self._refresh_generation = getattr(self, '_refresh_generation', 0) + 1
+        generation = self._refresh_generation
+        self.query_one("#wifi_status", Static).update("正在检查网络…")
+        app = self.app
+
+        def done(snapshot, error):
+            def ui():
+                if not self.is_mounted or generation != self._refresh_generation:
+                    return
+                self._render_networks(announce, focus_next)
+                if error:
+                    self.query_one("#wifi_status", Static).update(error)
+            _dispatch_worker_ui(app, ui)
+        self._refresh_cancel = self._wifi.refresh_async(done, force=True)
+
+    def _render_networks(self, announce: bool = False, focus_next: bool = False) -> None:
         self._networks = self._wifi.scan()
         self._online = self._wifi.is_online()
         ssid = self._wifi.connected_ssid()
@@ -1413,11 +1457,14 @@ class NetworkScreen(WizardScreen):
             status = "[bold]网络已连接，可以继续安装[/]"
             if ssid:
                 status += f"\n当前连接: {ssid}"
+        elif self._wifi.snapshot.attached:
+            status = "[bold yellow]网络已连接，互联网可用性尚未确认[/]"
+            if ssid:
+                status += f"\n当前连接: {ssid}"
         else:
-            status = (
-                "[bold yellow]未检测到网络连接[/]\n"
-                "选择下方 WiFi 后按「连接」（或 Enter）。"
-            )
+            status = "尚未检测到活动连接；可选择 WiFi 或离线安装。"
+        if self._wifi.snapshot.error:
+            status += f"\n{self._wifi.snapshot.error}"
         try:
             self.query_one("#wifi_status", Static).update(status)
         except Exception:
@@ -1439,7 +1486,7 @@ class NetworkScreen(WizardScreen):
             conn = self.query_one("#connect", Button)
             conn.label = "重新连接" if self._online else "连接"
             disc = self.query_one("#disconnect", Button)
-            disc.disabled = not self._online
+            disc.disabled = not bool(ssid)
         except Exception:
             pass
         if focus_next:
@@ -1473,8 +1520,12 @@ class NetworkScreen(WizardScreen):
             return
         self.query_one("#wifi_status", Static).update(f"正在连接 {net.ssid}…")
 
+        app = self.app
+
         def done(ok: bool, err: Optional[str], ssid: str) -> None:
             def ui() -> None:
+                if not self.is_mounted:
+                    return
                 if ok:
                     # Return focus to 继续 so Enter advances (list Enter stays = connect).
                     self.reload_networks(announce=False, focus_next=True)
@@ -1483,9 +1534,9 @@ class NetworkScreen(WizardScreen):
                         f"[bold red]{err or '连接失败'}[/]"
                     )
 
-            self.app.call_from_thread(ui)
+            _dispatch_worker_ui(app, ui)
 
-        self._wifi.connect(net, "", done)
+        self._connect_cancel = self._wifi.connect(net, "", done)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list.id == "wifi_list":
@@ -1506,17 +1557,22 @@ class NetworkScreen(WizardScreen):
                 self.query_one("#wifi_status", Static).update("当前没有 WiFi 连接可断开。")
                 return
 
+            app = self.app
+
             def done(ok: bool, result_ssid: str) -> None:
                 def ui() -> None:
+                    if not self.is_mounted:
+                        return
                     self.reload_networks(announce=False, focus_next=True)
 
-                self.app.call_from_thread(ui)
+                _dispatch_worker_ui(app, ui)
 
-            self._wifi.disconnect(ssid, done)
+            self._connect_cancel = self._wifi.disconnect(ssid, done)
             return
         super().on_button_pressed(event)
 
     def on_next(self) -> None:
+        self._wifi.core.set_offline(not self._online)
         self.app.push_screen(DiskScreen())
 
 
@@ -1582,8 +1638,8 @@ class DiskScreen(WizardScreen):
             self.app.push_screen(ProductMessageScreen("too_small", disk))
         elif gate.step == "external":
             self.app.push_screen(ProductMessageScreen("external", disk))
-        elif gate.step == "incomplete":
-            self.app.push_screen(ProductMessageScreen("incomplete", disk))
+        elif gate.step in ("incomplete", "unknown", "ambiguous"):
+            self.app.push_screen(ProductMessageScreen(gate.step, disk))
         else:
             self.app.push_screen(ModeScreen())
 
@@ -1617,16 +1673,14 @@ class ProductMessageScreen(WizardScreen):
             )
             self.focus_nav = "next"
             self._body = flow_copy.EXTERNAL_MSG.format(disk=disk) + "\n\n" + flow_copy.EXTERNAL_DETAILS
-        elif step == "incomplete":
-            self.title_text = flow_copy.INCOMPLETE_TITLE
+        elif step in ("incomplete", "unknown", "ambiguous"):
+            self.title_text = "安装检测未通过"
             self.subtitle_text = ""
-            self.nav_spec = (
-                ("back", flow_copy.BTN_BACK, ""),
-                ("next", flow_copy.BTN_CLEANUP, "-primary"),
-            )
-            self.focus_nav = "next"
+            self.nav_spec = (("back", flow_copy.BTN_BACK, ""),)
+            self.focus_nav = "back"
             self._body = (
-                flow_copy.INCOMPLETE_MSG.format(disk=disk) + "\n\n" + flow_copy.INCOMPLETE_DETAILS
+                f"磁盘 {disk} 检测状态：{step}。为保护数据，已阻止安装。\n\n"
+                "残留分区可能包含 frzr_home 或根分区中的个人数据。请先核实磁盘和分区身份并备份；不会自动清理。"
             )
         elif step == "no_shrink":
             self.title_text = flow_copy.NO_SHRINK_PART_TITLE
@@ -1648,14 +1702,14 @@ class ProductMessageScreen(WizardScreen):
         yield Static(self._body, id="body")
 
     def on_next(self) -> None:
-        if self.step == "too_small" or self.step in ("no_shrink", "offline"):
+        if self.step == "too_small" or self.step in ("no_shrink", "offline", "incomplete", "unknown", "ambiguous"):
             self._armed = False
             return
         if self.step == "external":
             gate = after_frzr_check(self.disk)
             self.app.has_existing_installation = gate.has_existing
-            if gate.step == "incomplete":
-                self.app.push_screen(ProductMessageScreen("incomplete", self.disk))
+            if gate.step in ("incomplete", "unknown", "ambiguous"):
+                self.app.push_screen(ProductMessageScreen(gate.step, self.disk))
             else:
                 self.app.push_screen(ModeScreen())
             return
@@ -1976,7 +2030,7 @@ class ExecutionScreen(Screen):
 
     def compose(self) -> ComposeResult:
         def body() -> ComposeResult:
-            yield ProgressBar(total=100, show_eta=False, id="bar")
+            yield ProgressBar(total=None, show_eta=False, id="bar")
             yield Static("", id="log")
 
         with PageFrame():
@@ -2019,6 +2073,7 @@ class ExecutionScreen(Screen):
         except Exception:
             pass
         self._lines: List[str] = []
+        self.session = InstallerSession(on_event=self._emit)
         self._ready = False
         self._ok = False
         _capture_when_ready(self, self.shot_name)
@@ -2036,11 +2091,11 @@ class ExecutionScreen(Screen):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "exit":
-            self.app.open_complete(
-                "cancelled",
-                flow_copy.COMPLETE_CANCEL_SUMMARY,
-                "安装已取消",
-            )
+            if self._ready:
+                return
+            self.session.cancel()
+            event.button.disabled = True
+            self.query_one("#subtitle", Label).update("取消已请求，等待安全边界；请勿关机")
         elif event.button.id == "next" and self._ready and self._ok:
             self.on_next()
 
@@ -2061,10 +2116,15 @@ class ExecutionScreen(Screen):
                 msg = event.message or event.stage
                 sub.update(msg)
                 self._append(msg)
-                try:
-                    bar.advance(8)
-                except Exception:
-                    pass
+                bar.update(total=None)
+            elif event.kind == EventKind.STATE:
+                sub.update(event.message)
+                self._append(event.message)
+            elif event.kind == EventKind.PROGRESS:
+                if event.ratio is None:
+                    bar.update(total=None)
+                else:
+                    bar.update(total=100, progress=event.ratio * 100)
             elif event.kind == EventKind.FINISHED:
                 self._ready = True
                 self._ok = bool(event.ok)
@@ -2072,7 +2132,7 @@ class ExecutionScreen(Screen):
                 if event.ok:
                     self.query_one("#title", Label).update(self.title_text)
                     sub.update("已完成，请点击「继续」")
-                    bar.update(progress=100)
+                    bar.update(total=100, progress=100)
                     nxt.disabled = False
                     nxt.focus()
                 else:
@@ -2080,8 +2140,8 @@ class ExecutionScreen(Screen):
                     sub.update(event.error or "执行失败，请查看下方日志")
                     nxt.disabled = True
                     self.app.open_complete(
-                        "failed",
-                        flow_copy.COMPLETE_FAIL_SUMMARY,
+                        "cancelled" if event.cancelled else "failed",
+                        flow_copy.COMPLETE_CANCEL_SUMMARY if event.cancelled else flow_copy.COMPLETE_FAIL_SUMMARY,
                         event.error or "",
                     )
                 done_label = f"{self.service_name}_done"
@@ -2109,22 +2169,7 @@ class BootstrapScreen(ExecutionScreen):
     service_name = "bootstrap"
 
     def _run(self) -> None:
-        plan: InstallPlan = self.app.plan
-        log_file = installer_log_file()
-
-        def on_event(event: ProgressEvent) -> None:
-            if event.kind == EventKind.FINISHED:
-                return
-            self._emit(event)
-
-        result = BootstrapService(on_event=on_event).run(plan, log_file=log_file)
-        if result.returncode != 0:
-            self._emit(
-                ProgressEvent.finished(False, error=f"bootstrap 失败 ({result.returncode})")
-            )
-        else:
-            after_bootstrap_success(self.app)
-            self._emit(ProgressEvent.finished(True))
+        self.session.run_bootstrap(self.app.plan, holder=self.app, log_file=installer_log_file())
 
     def on_next(self) -> None:
         self.app.push_screen(VersionScreen())
@@ -2147,15 +2192,16 @@ class VersionScreen(WizardScreen):
     def compose_content(self) -> ComposeResult:
         files = getattr(self.app, "local_frzr_files", []) or []
         has_local = bool(files)
-        net_ok = WifiService().is_online()
+        snapshot = WifiService().snapshot
+        net_ok = snapshot.internet is True
 
         yield Label("安装方式", classes="section-label")
         with RadioSet(id="source_set"):
             yield RadioButton(
                 "在线安装",
                 id="src_online",
-                value=net_ok,
-                disabled=not net_ok,
+                value=net_ok or not has_local,
+                disabled=False,
             )
             yield RadioButton(
                 "本地安装",
@@ -2208,8 +2254,12 @@ class VersionScreen(WizardScreen):
         yield ProductCheckbox(flow_copy.ADVANCED_ENABLE, id="opt_advanced", value=False)
 
     def on_mount(self) -> None:
-        src = "online" if WifiService().is_online() else "local"
+        src = "online" if WifiService().is_online() or not getattr(self.app, "local_frzr_files", []) else "local"
         self._apply_source_ui(src)
+        wifi = WifiService()
+        self._network_refresh = None
+        if not wifi.snapshot.offline:
+            self._network_refresh = wifi.refresh_async(lambda _snapshot, _error: None, force=True)
         self._refresh_preview()
         super().on_mount()
 
@@ -2221,6 +2271,11 @@ class VersionScreen(WizardScreen):
 
         focus_source()
         self.call_after_refresh(focus_source)
+
+    def on_unmount(self) -> None:
+        refresh = getattr(self, "_network_refresh", None)
+        if refresh:
+            refresh.set()
 
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         if event.radio_set.id == "source_set":
@@ -2360,10 +2415,10 @@ class VersionScreen(WizardScreen):
     def on_next(self) -> None:
         plan = self.app.plan
         plan.source = self._radio_value("source_set", "online")  # type: ignore[assignment]
-        if plan.source == "online" and not WifiService().is_online():
-            self._armed = False
-            self.app.push_screen(ProductMessageScreen("offline", ""))
-            return
+        if plan.source == "online":
+            # Explicit online selection supersedes a prior skip/offline choice.
+            # Fresh connectivity evidence is collected by the shared session.
+            WifiService().core.set_offline(False)
         if plan.source == "local":
             files = getattr(self.app, "local_frzr_files", []) or []
             idx = 0
@@ -2444,30 +2499,7 @@ class InstallScreen(ExecutionScreen):
     service_name = "install"
 
     def _run(self) -> None:
-        plan: InstallPlan = self.app.plan
-        status = (
-            "正在从本地镜像安装…"
-            if plan.source == "local"
-            else "正在下载系统镜像…"
-        )
-        self.app.call_from_thread(
-            lambda: self.query_one("#subtitle", Label).update(status)
-        )
-        apply_advanced_options(plan.advanced)
-
-        def on_event(event: ProgressEvent) -> None:
-            if event.kind == EventKind.FINISHED:
-                return
-            self._emit(event)
-
-        result = DeployService(on_event=on_event).run(plan, log_file=installer_log_file())
-        if result.returncode != 0:
-            self._emit(
-                ProgressEvent.finished(False, error=f"deploy 失败 ({result.returncode})")
-            )
-        else:
-            after_deploy_success()
-            self._emit(ProgressEvent.finished(True))
+        self.session.run_deploy(self.app.plan, log_file=installer_log_file())
 
     def on_next(self) -> None:
         self.app.push_screen(CompleteScreen("success"))
@@ -2479,6 +2511,10 @@ class CompleteScreen(WizardScreen):
     focus_nav = "reboot"
 
     def __init__(self, status: str = "success", summary: str = "", details: str = "") -> None:
+        self.uploader = None
+        self._upload_active = False
+        self._upload_status = None
+        self._upload_retry = None
         self.status = status
         self.summary = summary
         self.details = details
@@ -2534,16 +2570,33 @@ class CompleteScreen(WizardScreen):
             f"目标: {target}",
             "",
             flow_copy.LOG_FILE_LINE.format(log_file=installer_log_file()),
-            flow_copy.UPLOAD_WORKING,
         ]
         self._body_text = "\n".join(x for x in lines if x)
         yield Static(self._body_text, id="body")
+        self._upload_status = Static(flow_copy.UPLOAD_WORKING, id="upload-status", markup=False)
+        yield self._upload_status
+        retry = Button("重试上传日志", id="retry-upload")
+        retry.display = False
+        self._upload_retry = retry
+        yield retry
 
     def on_mount(self) -> None:
         super().on_mount()
+        self._upload_active = True
         self._start_upload()
 
+    def _upload_view_ready(self) -> bool:
+        # Mount can arrive while app shutdown is already detaching children.
+        # is_mounted alone does not establish that the current DOM still exists.
+        return bool(
+            self._upload_active and self.is_attached
+            and self._upload_status is not None and self._upload_status.is_attached
+            and self._upload_retry is not None and self._upload_retry.is_attached
+        )
+
     def _start_upload(self) -> None:
+        if not self._upload_view_ready():
+            return
         from installer.flow.env import skip_power_actions
 
         path = installer_log_file()
@@ -2560,27 +2613,59 @@ class CompleteScreen(WizardScreen):
             return
         from installer.backend.log_utils import AsyncLogUploader
 
-        def done(url: str | None) -> None:
-            extra = (
-                f"{flow_copy.UPLOAD_OK}\n{url}"
-                if url
-                else flow_copy.UPLOAD_FAIL
-                + "\n"
-                + flow_copy.UPLOAD_HINT.format(log_file=path)
-            )
-            self.app.call_from_thread(lambda: self._set_upload_line(extra))
+        if not self._upload_active:
+            return
+        app = self.app
+        if self.uploader is None:
+            def done(url: str | None) -> None:
+                try:
+                    app.call_from_thread(self._finish_upload, url)
+                except RuntimeError:
+                    pass  # The application has already exited.
+            self.uploader = AsyncLogUploader(path, done)
+        if self.uploader.is_uploading or self.uploader.url:
+            return
+        self._upload_retry.disabled = True
+        self._set_upload_line(flow_copy.UPLOAD_WORKING)
+        try:
+            self.uploader.start()
+        except RuntimeError:
+            self._finish_upload(None)
 
-        AsyncLogUploader(path, done).start()
+    def _finish_upload(self, url: str | None) -> None:
+        if not self._upload_view_ready():
+            return
+        self._set_upload_line(
+            f"{flow_copy.UPLOAD_OK}\n{url}" if url else
+            flow_copy.UPLOAD_FAIL + "\n" +
+            flow_copy.UPLOAD_HINT.format(log_file=installer_log_file())
+        )
+        retry = self._upload_retry
+        retry.display = not bool(url)
+        retry.disabled = bool(url)
 
     def _set_upload_line(self, extra: str) -> None:
-        self._body_text = self._body_text.replace(flow_copy.UPLOAD_WORKING, extra)
-        try:
-            self.query_one("#body", Static).update(self._body_text)
-        except Exception:
-            pass
+        if self._upload_view_ready():
+            self._upload_status.update(extra)
+
+    def on_unmount(self) -> None:
+        self._upload_active = False
+
+    def on_screen_suspend(self) -> None:
+        self._upload_active = False
+
+    def on_screen_resume(self) -> None:
+        self._upload_active = True
+        if self.uploader is not None and not self.uploader.is_uploading:
+            self._finish_upload(self.uploader.url)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id or ""
+        if bid == "retry-upload":
+            self._start_upload()
+            return
+        if bid in ("reboot", "shutdown", "exit", "reinstall"):
+            self._upload_active = False
         if bid == "reboot":
             flow_reboot()
             self.app.exit()
@@ -2598,6 +2683,7 @@ class CompleteScreen(WizardScreen):
         super().on_button_pressed(event)
 
     def on_next(self) -> None:
+        self._upload_active = False
         if self.status == "success":
             flow_reboot()
         self.app.exit()
@@ -2642,6 +2728,22 @@ class InstallerTui(App):
         self.local_frzr_files: List[dict] = list_local_frzr_files()
         self.has_existing_installation = False
         self.use_advanced = False
+
+    def exit(self, result=None, return_code=0, message=None) -> None:
+        screen = self.screen if self.screen_stack else None
+        if isinstance(screen, ExecutionScreen) and hasattr(screen, "session") and not screen._ready:
+            screen.session.cancel()
+            self.notify("取消已请求，等待进程安全退出；请勿关机")
+            return
+        super().exit(result=result, return_code=return_code, message=message)
+
+    def action_quit(self) -> None:
+        screen = self.screen if self.screen_stack else None
+        if isinstance(screen, ExecutionScreen) and hasattr(screen, "session") and not screen._ready:
+            screen.session.cancel()
+            self.notify("正在等待安全边界，请勿关闭安装程序")
+            return
+        self.exit()
 
     def open_complete(self, status: str, summary: str = "", details: str = "") -> None:
         self.push_screen(CompleteScreen(status, summary, details))

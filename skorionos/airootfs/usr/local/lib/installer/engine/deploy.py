@@ -51,7 +51,7 @@ class DeployService:
         return self.runner.process
 
     def cancel(self) -> None:
-        self.runner.cancel()
+        return self.runner.cancel()
 
     def run(self, plan: InstallPlan, *, log_file: Optional[str] = None) -> RunResult:
         argv, env = deploy_spec(plan)
@@ -66,9 +66,6 @@ class DeployService:
                 "(set INSTALLER_DRY_RUN=1 or INSTALLER_FRZR_DEPLOY=stub)"
             )
 
-        self.runner.emit(
-            ProgressEvent.stage("deploy", f"source={plan.source} target={deploy_target(plan)}")
-        )
         if log_file:
             os.makedirs(os.path.dirname(log_file) or ".", exist_ok=True)
             with open(log_file, "a", encoding="utf-8") as fh:
