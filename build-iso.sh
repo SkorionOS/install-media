@@ -28,8 +28,8 @@ AUR_PACKAGES="\
 "
 
 ADDITIONAL_PACKAGES="\
-    https://github.com/SkorionOS/linux-skorion/releases/download/v6.17.7-3/linux-skchos-6.17.7-3-x86_64.pkg.tar.zst \
-	https://github.com/SkorionOS/linux-skorion/releases/download/v6.17.7-3/linux-skchos-headers-6.17.7-3-x86_64.pkg.tar.zst \
+    https://github.com/SkorionOS/linux-skorion/releases/download/v7.3.8-sk1-1/linux-skchos-7.3.8.sk1-1-x86_64.pkg.tar.zst \
+	https://github.com/SkorionOS/linux-skorion/releases/download/v7.3.8-sk1-1/linux-skchos-headers-7.3.8.sk1-1-x86_64.pkg.tar.zst \
 "
 
 # create repo directory if it doesn't exist yet
@@ -87,7 +87,7 @@ echo "✅ All AUR packages built successfully (${#BUILT_PACKAGES[@]}/$total_pack
 cp -f /tmp/temp_repo/* ${LOCAL_REPO} || true
 
 # download additional packages to the repo
-curl -L --remote-name-all --output-dir ${LOCAL_REPO} ${ADDITIONAL_PACKAGES}
+curl --fail --location --retry 3 --remote-name-all --output-dir ${LOCAL_REPO} ${ADDITIONAL_PACKAGES}
 
 # Add the repo to the build
 repo-add ${LOCAL_REPO}/skorionos.db.tar.gz ${LOCAL_REPO}/*.pkg.*

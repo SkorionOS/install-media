@@ -106,13 +106,13 @@ jobs:
       - name: Download Steam
         if: matrix.download_steam
         run: |
-          URL="https://steamdeck-packages.steamos.cloud/archlinux-mirror/jupiter-main/os/x86_64/steam-jupiter-stable-1.0.0.85-2-x86_64.pkg.tar.zst"
+          URL="https://steamdeck-packages.steamos.cloud/archlinux-mirror/jupiter-main/os/x86_64/steam-jupiter-stable-1.0.0.85-13-x86_64.pkg.tar.zst"
           STM_PKG="steam-jupiter-stable.pkg.tar.zst"
           BOOTSTRAP_PKG="bootstraplinux_ubuntu12_32.tar.xz"
           BOOTSTRAP_PATH="usr/lib/steam/bootstraplinux_ubuntu12_32.tar.xz"
           BOOTSTRAP_PKG_DIR="skorionos/airootfs/root/packages"
 
-          curl -L -o $STM_PKG $URL
+          curl --fail --location --retry 3 -o "$STM_PKG" "$URL"
           mkdir -p $BOOTSTRAP_PKG_DIR
           tar -I zstd -xvf $STM_PKG $BOOTSTRAP_PATH -O > $BOOTSTRAP_PKG_DIR/$BOOTSTRAP_PKG
           # 检查 .tar.xz 文件格式是否正确
